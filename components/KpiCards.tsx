@@ -3,7 +3,8 @@
 import { dict } from "@/lib/i18n";
 import { gradeLabel } from "@/lib/suitability";
 import { civilTwilightEndMinutes, formatMinutes, hkMinutes, sunsetMinutes, sunriseMinutes } from "@/lib/sun";
-import type { Lang, Suitability, WeatherNow } from "@/lib/types";
+import type { AqhiNow, AqhiStationReading, Lang, Suitability, WeatherNow } from "@/lib/types";
+import { AQHI_LEVEL_META, classifyAqhi } from "@/lib/aqhi";
 import { weatherKind } from "@/lib/hko";
 import { CloudIcon, DropletIcon, FogIcon, PartlyIcon, RainIcon, StormIcon, SunIcon, SunsetIcon, SunriseIcon } from "./icons";
 
@@ -174,7 +175,49 @@ const GRADE_STYLE = {
   poor: { ring: "#B45309", chip: "bg-[#B45309] text-white", soft: "bg-[#B45309]/10 text-[#B45309]" },
 } as const;
 
-export function SuitabilityCard({ data, lang }: { data: Suitability; lang: Lang }) {
+function aqhiTimeLabel(iso: string | null, lang: Lang): string | null {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  return new Intl.DateTimeFormat(lang === "zh" ? "zh-Hant-HK" : "en-HK", {
+    timeZone: "Asia/Hong_Kong",
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).format(d);
+}
+
+function AqhiChip({ value, plus, lang }: { value: number; plus?: boolean; lang: Lang }) {
+  const meta = AQHI_LEVEL_META[classifyAqhi(value, plus)];
+  const shown = Number.isInteger(value) ? `${value}` : value.toFixed(1);
+  return (
+    <span
+      className="num inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-bold"
+      style={{ backgroundColor: meta.soft, color: meta.color }}
+    >
+      AQHI {shown}
+      {plus ? "+" : ""} · {meta.label[lang]}
+    </span>
+  );
+}
+
+export function SuitabilityCard({
+  data,
+  lang,
+  aqhi,
+  nearest,
+  sensitiveGroup,
+  onToggleSensitiveGroup,
+}: {
+  data: Suitability;
+  lang: Lang;
+  aqhi: AqhiNow;
+  nearest: { reading: AqhiStationReading; distanceKm: number } | null;
+  sensitiveGroup: boolean;
+  onToggleSensitiveGroup: () => void;
+}) {
   const c = dict[lang];
   const style = GRADE_STYLE[data.grade];
   const circumference = 2 * Math.PI * 34;
@@ -221,6 +264,76 @@ export function SuitabilityCard({ data, lang }: { data: Suitability; lang: Lang 
           )}
         </ul>
       </div>
+
+      <div className="mt-3 rounded-xl bg-sand/50 px-3 py-2">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <span className="text-[10px] font-semibold uppercase tracking-[0.12em] text-ink/45">{c.aqhi}</span>
+          {aqhi.generalMedian !== null ? (
+            <>
+              <AqhiChip value={aqhi.generalMedian} plus={aqhi.generalMedianPlus} lang={lang} />
+              <span className="text-[10px] text-ink/50">{c.aqhiMedian}</span>
+            </>
+          ) : null}
+        </div>
+        {aqhi.generalMedian !== null ? (
+          <p className="mt-1.5 text-[10.5px] leading-relaxed text-ink/60">
+            {aqhi.generalMax ? (
+              <>
+                {c.aqhiHighest}: {lang === "zh" ? aqhi.generalMax.name : aqhi.generalMax.nameEn}{" "}
+                <span className="num font-semibold text-ink/80">
+                  {aqhi.generalMax.value}
+                  {aqhi.generalMax.plus ? "+" : ""}
+                </span>
+              </>
+            ) : null}
+            {nearest ? (
+              <>
+                {aqhi.generalMax ? " · " : ""}
+                {c.aqhiNearest}: {lang === "zh" ? nearest.reading.name : nearest.reading.nameEn}{" "}
+                <span className="num font-semibold text-ink/80">
+                  {nearest.reading.value}
+                  {nearest.reading.plus ? "+" : ""}
+                </span>{" "}
+                ({c.aqhiAboutKm(nearest.distanceKm.toFixed(1))})
+              </>
+            ) : null}
+          </p>
+        ) : (
+          <p className="mt-1.5 text-[10.5px] leading-relaxed text-amber">{c.aqhiUnavailable}</p>
+        )}
+        <p className="mt-1 text-[9.5px] text-ink/40">
+          {c.aqhiSource}
+          {aqhiTimeLabel(aqhi.publishedAt, lang)
+            ? ` · ${c.aqhiUpdatedAt(aqhiTimeLabel(aqhi.publishedAt, lang) as string)}`
+            : ""}
+          {` · ${aqhi.readings.length}/18`}
+        </p>
+        {aqhi.stale && aqhi.readings.length ? (
+          <p className="mt-1 text-[10px] font-semibold text-amber">{c.aqhiStale}</p>
+        ) : null}
+      </div>
+
+      {data.sensitiveNote ? (
+        <div
+          className={`mt-2 rounded-xl px-3 py-2 ${
+            sensitiveGroup ? "border border-amber/40 bg-amber/10" : "bg-sand/50"
+          }`}
+        >
+          <p className="text-[10px] font-bold text-ink/60">{c.sensitiveTitle}</p>
+          <p className="mt-0.5 text-[10.5px] leading-relaxed text-ink/70">{data.sensitiveNote[lang]}</p>
+          <p className="mt-0.5 text-[9px] text-ink/40">{c.sensitiveDisclaimer}</p>
+        </div>
+      ) : null}
+
+      <label className="mt-2 flex cursor-pointer items-center gap-2 px-1 text-[10.5px] text-ink/60">
+        <input
+          type="checkbox"
+          checked={sensitiveGroup}
+          onChange={onToggleSensitiveGroup}
+          className="h-3.5 w-3.5 accent-[#1B4332]"
+        />
+        {c.sensitiveToggle}
+      </label>
 
       <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl bg-sand/50 px-3 py-2">
         <span className="text-[10px] font-semibold uppercase tracking-[0.12em] text-ink/45">{c.latestStart}</span>

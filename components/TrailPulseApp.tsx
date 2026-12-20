@@ -22,9 +22,10 @@ const ElevationProfile = dynamic(() => import("./ElevationProfile"), {
 import { buildChecklist } from "@/lib/checklist";
 import { dict } from "@/lib/i18n";
 import { filterRoutes, getRoute, routes } from "@/lib/routes";
+import { nearestGeneralStation } from "@/lib/aqhi";
 import { suitability } from "@/lib/suitability";
 import { sunriseMinutes, sunsetMinutes, formatMinutes } from "@/lib/sun";
-import type { Filters, Lang, RouteTag, WeatherNow } from "@/lib/types";
+import type { AqhiNow, Filters, Lang, RouteTag, WeatherNow } from "@/lib/types";
 import { SunriseIcon, SunsetIcon } from "./icons";
 
 const DEFAULT_FILTERS: Filters = {
@@ -54,16 +55,33 @@ const ALL_TAGS: RouteTag[] = [
   "night",
 ];
 
-export default function TrailPulseApp({ initialWeather }: { initialWeather: WeatherNow }) {
+const STORAGE_KEY = "trailpulse-hk:v1";
+
+type StoredSettings = {
+  lang?: Lang;
+  sensitiveGroup?: boolean;
+  checkedByRoute?: Record<string, Record<string, boolean>>;
+};
+
+export default function TrailPulseApp({
+  initialWeather,
+  initialAqhi,
+}: {
+  initialWeather: WeatherNow;
+  initialAqhi: AqhiNow;
+}) {
   const params = useSearchParams();
   const [lang, setLang] = useState<Lang>("zh");
   const [filters, setFilters] = useState<Filters>(DEFAULT_FILTERS);
   const [selectedId, setSelectedId] = useState<string>("dragons-back");
   const [weather, setWeather] = useState<WeatherNow>(initialWeather);
+  const [aqhi, setAqhi] = useState<AqhiNow>(initialAqhi);
+  const [sensitiveGroup, setSensitiveGroup] = useState(false);
+  const [checkedByRoute, setCheckedByRoute] = useState<Record<string, Record<string, boolean>>>({});
+  const [storageLoaded, setStorageLoaded] = useState(false);
   const [now, setNow] = useState<Date | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-  const [checked, setChecked] = useState<Record<string, boolean>>({});
   const [showAll, setShowAll] = useState(false);
   const [isMobile, setIsMobile] = useState(false);
   const lastApplied = useRef<string | null>(null);
@@ -83,6 +101,36 @@ export default function TrailPulseApp({ initialWeather }: { initialWeather: Weat
     const timer = window.setInterval(() => setNow(new Date()), 30000);
     return () => window.clearInterval(timer);
   }, []);
+
+  // Restore settings/progress (language, sensitive-group toggle, pack
+  // checklist per route) from localStorage. A shared URL below still wins
+  // for language when it specifies one.
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const stored = JSON.parse(raw) as StoredSettings;
+        if (stored.lang === "zh" || stored.lang === "en") setLang(stored.lang);
+        if (typeof stored.sensitiveGroup === "boolean") setSensitiveGroup(stored.sensitiveGroup);
+        if (stored.checkedByRoute && typeof stored.checkedByRoute === "object") {
+          setCheckedByRoute(stored.checkedByRoute);
+        }
+      }
+    } catch {
+      /* storage unavailable (e.g. private mode) — run without persistence */
+    }
+    setStorageLoaded(true);
+  }, []);
+
+  useEffect(() => {
+    if (!storageLoaded) return;
+    try {
+      const stored: StoredSettings = { lang, sensitiveGroup, checkedByRoute };
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
+    } catch {
+      /* ignore write failures */
+    }
+  }, [storageLoaded, lang, sensitiveGroup, checkedByRoute]);
 
   // Read a shared plan from the URL (and re-apply it if the query changes).
   useEffect(() => {
@@ -109,11 +157,16 @@ export default function TrailPulseApp({ initialWeather }: { initialWeather: Weat
     });
   }, [params]);
 
-  const today = useMemo(() => suitability(weather, now ?? new Date()), [weather, now]);
+  const today = useMemo(() => suitability(weather, now ?? new Date(), aqhi), [weather, now, aqhi]);
   const filtered = useMemo(() => filterRoutes(filters, today.score), [filters, today.score]);
   const selected = getRoute(selectedId) ?? routes[0];
   const checklist = useMemo(() => buildChecklist(selected, weather, now ?? new Date()), [selected, weather, now]);
   const topPickId = filters.sort === "recommended" ? filtered[0]?.id : undefined;
+  const nearestAqhi = useMemo(
+    () => nearestGeneralStation(aqhi.readings, selected.start.lat, selected.start.lng),
+    [aqhi.readings, selected],
+  );
+  const checked = checkedByRoute[selected.id] ?? {};
 
   // Keep the detail panel in step with the filters.
   useEffect(() => {
@@ -141,17 +194,30 @@ export default function TrailPulseApp({ initialWeather }: { initialWeather: Weat
 
   const refresh = useCallback(async () => {
     setRefreshing(true);
+    const headers = { Pragma: "no-cache", "Cache-Control": "no-cache" };
     try {
-      const res = await fetch(`/api/weather?t=${Date.now()}`, {
-        cache: "no-store",
-        headers: { Pragma: "no-cache", "Cache-Control": "no-cache" },
-      });
-      if (res.ok) {
-        const data = (await res.json()) as WeatherNow;
+      const [weatherRes, aqhiRes] = await Promise.allSettled([
+        fetch(`/api/weather?t=${Date.now()}`, { cache: "no-store", headers }),
+        fetch(`/api/aqhi?t=${Date.now()}`, { cache: "no-store", headers }),
+      ]);
+      if (weatherRes.status === "fulfilled" && weatherRes.value.ok) {
+        const data = (await weatherRes.value.json()) as WeatherNow;
         if (!data.stale) setWeather(data);
       }
+      if (aqhiRes.status === "fulfilled" && aqhiRes.value.ok) {
+        const data = (await aqhiRes.value.json()) as AqhiNow;
+        if (data.readings.length) {
+          setAqhi(data);
+        } else {
+          // Feed failed with no server copy: keep any reading we already
+          // have but mark it stale instead of presenting it as live.
+          setAqhi((prev) => (prev.readings.length ? { ...prev, stale: true } : data));
+        }
+      } else {
+        setAqhi((prev) => (prev.readings.length ? { ...prev, stale: true } : prev));
+      }
     } catch {
-      /* keep the last reading */
+      /* keep the last readings */
     } finally {
       setRefreshing(false);
     }
@@ -167,11 +233,14 @@ export default function TrailPulseApp({ initialWeather }: { initialWeather: Weat
     window.setTimeout(() => setToast(null), 2600);
   }, [c.copied, c.copyFailed]);
 
-  const toggleChecked = (id: string) => setChecked((prev) => ({ ...prev, [id]: !prev[id] }));
+  const toggleChecked = (id: string) =>
+    setCheckedByRoute((prev) => ({
+      ...prev,
+      [selected.id]: { ...(prev[selected.id] ?? {}), [id]: !(prev[selected.id]?.[id] ?? false) },
+    }));
 
-  useEffect(() => {
-    setChecked({});
-  }, [selectedId]);
+  const resetChecked = () =>
+    setCheckedByRoute((prev) => ({ ...prev, [selected.id]: {} }));
 
   const sunrise = now ? sunriseMinutes(now) : sunriseMinutes(new Date());
   const sunset = now ? sunsetMinutes(now) : sunsetMinutes(new Date());
@@ -209,7 +278,14 @@ export default function TrailPulseApp({ initialWeather }: { initialWeather: Weat
             <SunsetCard lang={lang} now={now} />
           </div>
           <div className="w-[86%] min-w-[270px] shrink-0 snap-start sm:w-auto sm:min-w-0">
-            <SuitabilityCard data={today} lang={lang} />
+            <SuitabilityCard
+              data={today}
+              lang={lang}
+              aqhi={aqhi}
+              nearest={nearestAqhi}
+              sensitiveGroup={sensitiveGroup}
+              onToggleSensitiveGroup={() => setSensitiveGroup((v) => !v)}
+            />
           </div>
         </div>
 
@@ -267,7 +343,7 @@ export default function TrailPulseApp({ initialWeather }: { initialWeather: Weat
               lang={lang}
               checked={checked}
               onToggle={toggleChecked}
-              onReset={() => setChecked({})}
+              onReset={resetChecked}
             />
           </div>
         </div>

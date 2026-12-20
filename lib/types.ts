@@ -75,11 +75,54 @@ export type WeatherNow = {
   stale: boolean;
 };
 
+export type AqhiLevel = "low" | "moderate" | "high" | "veryHigh" | "serious";
+
+export type AqhiStationReading = {
+  id: string;
+  name: string;
+  nameEn: string;
+  type: "general" | "roadside";
+  lat: number;
+  lng: number;
+  value: number;
+  plus: boolean;
+  level: AqhiLevel;
+};
+
+/**
+ * EPD AQHI snapshot (hourly RSS, 18 stations).
+ * `status: "error"` with no readings means the feed could not be read and
+ * there is no last-good copy — the UI must say so instead of claiming live
+ * data. `stale: true` means readings are the last successful copy.
+ */
+export type AqhiNow = {
+  status: "ok" | "error";
+  stale: boolean;
+  /** EPD feed publication time (ISO), null when unknown. */
+  publishedAt: string | null;
+  /** When this server last tried to fetch the feed (ISO). */
+  fetchedAt: string;
+  readings: AqhiStationReading[];
+  /** Median AQHI across the general (non-roadside) stations present. */
+  generalMedian: number | null;
+  /** True when the median general station itself reads 10+. */
+  generalMedianPlus: boolean;
+  /** Highest general-station reading present. */
+  generalMax: AqhiStationReading | null;
+  sourceUrl: string;
+};
+
 export type Suitability = {
   score: number;
   grade: "great" | "good" | "fair" | "poor";
   reasons: Bi[];
   latestStart: string | null;
+  /** Points deducted for air quality (0 when AQHI is low or unavailable). */
+  airPenalty: number;
+  /** Whether AQHI was actually included in the score. */
+  airIncluded: boolean;
+  /** Extra guidance for elderly / children / respiratory-sensitive hikers. */
+  sensitiveNote: Bi | null;
 };
 
 export type Filters = {

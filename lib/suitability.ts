@@ -1,4 +1,5 @@
-import type { Bi, Suitability, WeatherNow } from "./types";
+import type { AqhiNow, Bi, Suitability, WeatherNow } from "./types";
+import { AQHI_LEVEL_META, aqhiPenalty, classifyAqhi, sensitiveAqhiNote } from "./aqhi";
 import { maxRainfall } from "./hko";
 import { formatMinutes, hkMinutes, minutesUntilSunset, sunsetMinutes } from "./sun";
 
@@ -25,9 +26,40 @@ const WARNING_TEXT: Record<string, Bi> = {
   WFROST: { zh: "霜凍警告，高地路面可能結霜", en: "Frost warning — icy patches on high ground" },
 };
 
-export function suitability(weather: WeatherNow, now = new Date()): Suitability {
+export function suitability(
+  weather: WeatherNow,
+  now = new Date(),
+  aqhi?: AqhiNow | null,
+): Suitability {
   let score = 92;
   const reasons: Bi[] = [];
+
+  // Air quality: representative value is the median of the EPD general
+  // stations (roadside stations reflect kerbside traffic, not trail air).
+  // When the feed is unavailable the score simply excludes air quality and
+  // says so, rather than inventing a reading.
+  let airPenalty = 0;
+  let airIncluded = false;
+  let sensitiveNote: Bi | null = null;
+  const airReason: Bi =
+    aqhi && aqhi.generalMedian !== null
+      ? (() => {
+          const median = aqhi.generalMedian;
+          const level = classifyAqhi(median, aqhi.generalMedianPlus);
+          airPenalty = aqhiPenalty(median, aqhi.generalMedianPlus);
+          airIncluded = true;
+          sensitiveNote = sensitiveAqhiNote(level);
+          const shown = `${Number.isInteger(median) ? median : median.toFixed(1)}${aqhi.generalMedianPlus ? "+" : ""}`;
+          return {
+            zh: `空氣質素健康指數 AQHI ${shown}（${AQHI_LEVEL_META[level].label.zh}，一般站中位數）${airPenalty ? `，適宜度扣 ${airPenalty} 分` : "，空氣清新"}`,
+            en: `AQHI ${shown} (${AQHI_LEVEL_META[level].label.en}, general-station median)${airPenalty ? ` — ${airPenalty} points off suitability` : " — clean air"}`,
+          };
+        })()
+      : {
+          zh: "暫時讀不到環保署 AQHI，今次適宜度未計空氣質素",
+          en: "EPD AQHI is unavailable right now, so this score excludes air quality",
+        };
+  score -= airPenalty;
 
   const temp = weather.temperature.find((t) => t.place === "香港天文台")?.value ?? weather.temperature[0]?.value ?? 24;
   if (temp > 32) {
@@ -95,7 +127,16 @@ export function suitability(weather: WeatherNow, now = new Date()): Suitability 
   const latest = sunsetMinutes(now) - buffer;
   const latestStart = latest > hkMinutes(now) ? formatMinutes(latest) : null;
 
-  return { score, grade, reasons: reasons.slice(0, 3), latestStart };
+  // Air quality always shows first so it is never crowded out by weather.
+  return {
+    score,
+    grade,
+    reasons: [airReason, ...reasons].slice(0, 3),
+    latestStart,
+    airPenalty,
+    airIncluded,
+    sensitiveNote,
+  };
 }
 
 export function gradeLabel(grade: Suitability["grade"], lang: "zh" | "en"): string {
